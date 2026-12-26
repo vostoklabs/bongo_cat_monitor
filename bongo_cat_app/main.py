@@ -5,6 +5,15 @@ Fixed threading model - Engine ALWAYS runs on main thread for proper keyboard ti
 """
 
 import sys
+import os
+
+# Force UTF-8 encoding for Windows console to support emojis
+os.environ['PYTHONUTF8'] = '1'
+if sys.stdout:
+    sys.stdout.reconfigure(encoding='utf-8')
+if sys.stderr:
+    sys.stderr.reconfigure(encoding='utf-8')
+
 import signal
 import argparse
 import threading
@@ -99,24 +108,55 @@ class BongoCatApplication:
             print("💡 Settings window available from tray menu")
             print("🎯 Starting animation engine on MAIN THREAD for optimal responsiveness...")
             
-            # CRITICAL FIX: Engine ALWAYS runs on main thread (like original script)  
+            # CRITICAL FIX: Engine ALWAYS runs on main thread (like original script)
             # This ensures proper keyboard listener timing regardless of start mode
-            self.engine.start_monitoring()
+            monitoring_started = self.engine.start_monitoring()
+            
+            if not monitoring_started:
+                # Serial connection failed - keep tray alive and retry in background
+                print("\n⚠️ ESP32 not available - keeping tray alive for background retry...")
+                print("🔄 Will retry connection every 10 seconds")
+                print("🖱️ Right-click tray icon for manual reconnect options")
+                self._start_background_retry()
+            else:
+                # Normal flow - start_monitoring() is blocking (keyboard listener.join())
+                # When it returns, we fall through to shutdown
+                pass
                 
         except KeyboardInterrupt:
             print("\n🛑 Interrupted by user")
         except Exception as e:
             print(f"❌ Runtime error: {e}")
+            import traceback
+            traceback.print_exc()
             return 1
         finally:
             self.shutdown()
         
         return 0
-    
 
+    def _start_background_retry(self):
+        """Keep the tray alive and connect in the background once the ESP32 is available"""
+        def retry_then_monitor():
+            if self.engine.wait_for_connection():
+                print("✅ Connected! Starting monitoring...")
+                self.engine.run_monitoring()
+        
+        threading.Thread(target=retry_then_monitor, daemon=True).start()
+        
+        # Keep main thread alive for the tray to function
+        while self.running:
+            try:
+                time.sleep(1)
+            except KeyboardInterrupt:
+                print("\n🛑 Interrupted by user")
+                break
     
     def shutdown(self):
         """Shutdown the application gracefully"""
+        if not self.running:
+            return  # Prevent double shutdown
+        
         print("🛑 Shutting down components...")
         
         self.running = False

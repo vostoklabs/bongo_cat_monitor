@@ -14,7 +14,91 @@ import sys
 import platform
 import psutil
 import datetime
+import re
 from typing import Callable, Optional, Dict, Any
+
+
+# Known processes that commonly conflict with ESP32 serial port access
+_CONFLICTING_PROCESSES = [
+    "SignalRgb.exe",
+    "upsMonitor.exe",  # ViewPower UPS software (background service)
+    "ViewPower.exe",
+    "arduino.exe",
+    "Arduino IDE.exe",  # Arduino IDE 2.x
+    "putty.exe",
+    "PuTTY.exe",
+    "RealTerm.exe",
+    "hterm.exe",
+    "TeraTerm.exe",
+    "teraterm.exe",
+    "mobaxterm.exe",
+    "MobaXTerm.exe",
+    "CoolTerm.exe",
+    "minicom",
+    "picocom",
+]
+
+
+def _get_conflicting_processes() -> list:
+    """Check for known processes that may conflict with ESP32 serial port access.
+    
+    Returns a list of running conflicting process names (empty list if none found).
+    """
+    found = []
+    conflicting_lower = {p.lower() for p in _CONFLICTING_PROCESSES}
+    try:
+        for proc in psutil.process_iter(['pid', 'name']):
+            try:
+                proc_name = proc.info['name']
+                if proc_name and proc_name.lower() in conflicting_lower:
+                    if proc_name not in found:
+                        found.append(proc_name)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                pass
+    except Exception:
+        pass
+    return found
+
+
+def _get_user_friendly_error(exception: Exception) -> str:
+    """Translate a serial connection exception into a user-friendly message.
+    
+    Maps common serial errors to readable explanations and detects conflicting
+    applications that may be holding the port.
+    """
+    error_str = str(exception).lower()
+    
+    # Access Denied / Port in use
+    if isinstance(exception, PermissionError) or 'access denied' in error_str or 'permission' in error_str:
+        conflicting = _get_conflicting_processes()
+        if conflicting:
+            names = ", ".join(conflicting)
+            return f"Serial port is possibly in use by: {names}.\nPlease close those programs and try again."
+        return "Serial port is in use by another program.\nPlease close any other program using this port and try again."
+    
+    # Port not found / device unplugged
+    # (pyserial wraps the original error, so its type only shows up in the text)
+    missing_port = re.search(r"could not open port '?([^':]+)'?: filenotfounderror", str(exception), re.IGNORECASE)
+    if missing_port:
+        return f"Port {missing_port.group(1)} was not found.\nPlug in your ESP32 or choose another port in Settings."
+    if isinstance(exception, FileNotFoundError) or 'no such file' in error_str or 'no such port' in error_str or 'not found' in error_str:
+        return "ESP32 device not found.\nPlease plug in your ESP32 and try again."
+    
+    # Serial exception - various sub-types
+    if isinstance(exception, serial.SerialException):
+        if 'could not open' in error_str:
+            return f"Could not open serial port: {exception}\nThe port may be in use by another program."
+        if 'invalid' in error_str:
+            return f"Invalid serial port configuration: {exception}\nPlease check your COM port settings."
+        return f"Serial communication error: {exception}"
+    
+    # Timeout
+    if 'timeout' in error_str:
+        return "Connection timed out.\nPlease check the ESP32 is properly connected."
+    
+    # Generic fallback - include the original message
+    return f"Connection failed: {exception}"
+
 
 class BongoCatEngine:
     """Bongo Cat engine using proven original implementation with configuration support"""
@@ -114,9 +198,22 @@ class BongoCatEngine:
         # ENHANCED THREAD SYNCHRONIZATION - Protect both data and serial communication
         self._data_lock = threading.Lock()  # Protect shared data structures
         self._serial_lock = threading.Lock()  # CRITICAL: Protect serial port from thread conflicts
+        self._connect_mutex = threading.Lock()
+        
+        # Background reconnect state (see wait_for_connection)
+        self.retry_interval = 10  # seconds between attempts
+        self._retry_lock = threading.Lock()
+        self._retry_active = False
+        self._retry_wake = threading.Event()  # Set to try again right away
+        self._stopping = False
         
         # Configuration change callbacks
         self.config_callbacks: Dict[str, Callable] = {}
+        
+        # Connection notification state
+        self._last_connection_error = None  # Stores the last connection exception
+        self._connection_notified = False   # Track if we already showed a notification this session
+        self.last_connection_error_message = None  # Friendly text of the last failure (persists in tray)
         
         # Setup configuration callbacks if config manager provided
         if self.config:
@@ -126,6 +223,58 @@ class BongoCatEngine:
         """Set reference to system tray for status updates"""
         self.tray = tray
         print("🔗 Engine connected to system tray for status updates")
+    
+    def show_connection_notification(self, success: bool, exception: Exception = None):
+        """Show a desktop notification for connection status.
+        
+        Only shows notifications on failure at startup, or on success after a previous failure.
+        Silent on initial success at startup.
+        
+        Args:
+            success: True if connection succeeded, False if it failed.
+            exception: The exception that caused failure (only used when success=False).
+        """
+        if success:
+            # Only notify on success if we had a previous failure
+            if not self._connection_notified:
+                return  # Silent success on startup
+            # We had a previous failure, now succeeded - notify
+            if self.tray:
+                self.tray.show_notification(
+                    title="Bongo Cat Connected",
+                    message="Successfully connected to ESP32!"
+                )
+            print("🔔 Background retry succeeded - notification sent")
+        else:
+            # Connection failed - always notify
+            if exception:
+                message = _get_user_friendly_error(exception)
+            else:
+                message = "Could not connect to ESP32."
+            if self.tray:
+                self.tray.show_notification(
+                    title="Bongo Cat Connection Failed",
+                    message=f"{message}\nHover or right-click the tray icon to see this again."
+                )
+            print(f"🔔 Connection failed - notification sent: {message}")
+        
+        self._connection_notified = True
+    
+    def _report_connection_failure(self, exception: Exception = None):
+        """Remember why the connection failed and show it persistently in the tray.
+
+        Toast notifications vanish after a few seconds, so the reason is also
+        kept in the tray tooltip, the tray menu and a red badge on the icon
+        until the next successful connection.
+        """
+        if exception is not None:
+            message = _get_user_friendly_error(exception)
+        else:
+            message = "Could not connect to ESP32."
+        self.last_connection_error_message = message
+        if self.tray:
+            # First line is the short reason, e.g. "Serial port is possibly in use by: SignalRgb.exe."
+            self.tray.update_connection_status("error", detail=message.split("\n")[0])
     
     def _on_config_change(self, key: str, value: Any):
         """Handle configuration changes - NO SERIAL COMMANDS to prevent thread conflicts"""
@@ -230,67 +379,139 @@ class BongoCatEngine:
 
     def connect_serial(self, retries=3):
         """Connect to ESP32 via serial with retry logic - EXACT ORIGINAL IMPLEMENTATION"""
-        if self.port == 'AUTO' or not self.port:
-            detected_port = self.find_esp32_port()
-            if detected_port:
-                self.port = detected_port
-            else:
-                print("❌ Could not auto-detect ESP32. Please specify port manually.")
-                return False
+        with self._connect_mutex:
+            if self.port == 'AUTO' or not self.port:
+                detected_port = self.find_esp32_port()
+                if detected_port:
+                    self.port = detected_port
+                else:
+                    print("❌ Could not auto-detect ESP32. Please specify port manually.")
+                    self._last_connection_error = FileNotFoundError("ESP32 not found")
+                    self._report_connection_failure(self._last_connection_error)
+                    return False
+
+            if self.serial_conn is not None:
+                try:
+                    if self.serial_conn.is_open:
+                        self.serial_conn.close()
+                except Exception:
+                    pass
+                self.serial_conn = None
+            
+            for attempt in range(retries):
+                try:
+                    if attempt > 0:
+                        print(f"🔄 Retry attempt {attempt + 1}/{retries}...")
+                        time.sleep(2)
+                    
+                    print(f"🔌 Connecting to {self.port}...")
+                    # ESP32-optimized serial configuration to prevent freezes
+                    # EXACT ORIGINAL: Simple serial connection like the working script
+                    self.serial_conn = serial.Serial(
+                        port=self.port,
+                        baudrate=self.baudrate,
+                        timeout=1
+                    )
+                    time.sleep(2)  # Wait for ESP32 to restart
+                    
+                    # Test connection
+                    self.send_command("PING")
+                    time.sleep(0.1)
+                    
+                    if self.serial_conn.in_waiting > 0:
+                        response = self.serial_conn.readline().decode().strip()
+                        if "PONG" in response:
+                            print(f"✅ Connected to Bongo Cat on {self.port}")
+                            print(f"🐱 ESP32 Response: {response}")
+                            # Send initial time sync
+                            self.send_initial_sync()
+                            # Update tray connection status
+                            if self.tray:
+                                self.tray.update_connection_status("connected")
+                            return True
+                    
+                    print(f"✅ Connected to {self.port}")
+                    # Send initial time sync
+                    self.send_initial_sync()
+                    # Update tray connection status
+                    if self.tray:
+                        self.tray.update_connection_status("connected")
+                    return True
+                    
+                except Exception as e:
+                    print(f"❌ Connection failed: {e}")
+                    self._last_connection_error = e  # Store for notification
+                    try:
+                        if self.serial_conn is not None and self.serial_conn.is_open:
+                            self.serial_conn.close()
+                    except Exception:
+                        pass
+                    self.serial_conn = None
+                    if attempt < retries - 1:
+                        continue
+                    self._report_connection_failure(e)
+                    return False
+            
+            # Update tray connection status on failure
+            self._report_connection_failure(self._last_connection_error)
+            return False
+    
+    def get_configured_port(self) -> str:
+        """Port chosen in the settings, or 'AUTO' to scan for the ESP32"""
+        if self.config:
+            return self.config.get_connection_settings().get('com_port') or 'AUTO'
+        return 'AUTO'
+    
+    def wait_for_connection(self) -> bool:
+        """Keep trying to connect until it works (True) or the app stops (False).
         
-        for attempt in range(retries):
-            try:
-                if attempt > 0:
-                    print(f"🔄 Retry attempt {attempt + 1}/{retries}...")
-                    time.sleep(2)
-                
-                print(f"🔌 Connecting to {self.port}...")
-                # ESP32-optimized serial configuration to prevent freezes
-                # EXACT ORIGINAL: Simple serial connection like the working script
-                self.serial_conn = serial.Serial(
-                    port=self.port,
-                    baudrate=self.baudrate,
-                    timeout=1
-                )
-                time.sleep(2)  # Wait for ESP32 to restart
-                
-                # Test connection
-                self.send_command("PING")
-                time.sleep(0.1)
-                
-                if self.serial_conn.in_waiting > 0:
-                    response = self.serial_conn.readline().decode().strip()
-                    if "PONG" in response:
-                        print(f"✅ Connected to Bongo Cat on {self.port}")
-                        print(f"🐱 ESP32 Response: {response}")
-                        # Send initial time sync
-                        self.send_initial_sync()
-                        # Update tray connection status
-                        if self.tray:
-                            self.tray.update_connection_status("connected")
-                        return True
-                
-                print(f"✅ Connected to {self.port}")
-                # Send initial time sync
-                self.send_initial_sync()
-                # Update tray connection status
-                if self.tray:
-                    self.tray.update_connection_status("connected")
-                return True
-                
-            except Exception as e:
-                print(f"❌ Connection failed: {e}")
-                if attempt < retries - 1:
-                    continue
-                # Update tray connection status on failure
-                if self.tray:
-                    self.tray.update_connection_status("error")
+        Blocking, so call it from a background thread. Only one loop runs at a time.
+        """
+        with self._retry_lock:
+            if self._retry_active:
                 return False
-        
-        # Update tray connection status on failure
-        if self.tray:
-            self.tray.update_connection_status("error")
-        return False
+            self._retry_active = True
+        try:
+            while not self._stopping:
+                if self.tray:
+                    self.tray.update_connection_status("connecting")
+                requested = self._retry_wake.wait(timeout=self.retry_interval)
+                self._retry_wake.clear()
+                if self._stopping:
+                    break
+                if requested:
+                    self._connection_notified = True  # The user asked, so report success too
+                
+                # Start from the configured port again: with AUTO this re-scans, so we
+                # don't stick to a COM port the ESP32 is no longer on
+                self.port = self.get_configured_port()
+                try:
+                    connected = self.connect_serial()
+                except Exception as e:
+                    self._last_connection_error = e
+                    self._report_connection_failure(e)
+                    connected = False
+                
+                if connected:
+                    if self._stopping:
+                        self.disconnect_serial()
+                        break
+                    self.show_connection_notification(success=True)
+                    return True
+                if requested:
+                    self.show_connection_notification(success=False, exception=self._last_connection_error)
+            return False
+        finally:
+            with self._retry_lock:
+                self._retry_active = False
+    
+    def reconnect_now(self):
+        """Reconnect on user request. Blocking, so call it from a background thread."""
+        self._retry_wake.set()
+        # Before monitoring has started, the startup attempt or its retry loop does
+        # the connecting (and starts monitoring afterwards); it only had to be woken up
+        if self.running and self.wait_for_connection():
+            self.apply_all_config_to_arduino()  # The ESP32 restarts on connect
     
     def send_initial_sync(self):
         """Send initial time and system stats when connection is established - EXACT ORIGINAL IMPLEMENTATION"""
@@ -788,8 +1009,14 @@ class BongoCatEngine:
         print("-" * 65)
         
         if not self.connect_serial():
+            # Show notification on startup failure only
+            self.show_connection_notification(success=False, exception=self._last_connection_error)
             return False
         
+        return self.run_monitoring()
+    
+    def run_monitoring(self):
+        """Run the monitor on an established connection (blocks on the keyboard listener)"""
         self.running = True
         
         # Start real-time system monitoring thread
@@ -818,6 +1045,8 @@ class BongoCatEngine:
         """Stop the typing monitor - EXACT ORIGINAL IMPLEMENTATION"""
         print("\n🛑 Stopping Bongo Cat monitor...")
         self.running = False
+        self._stopping = True
+        self._retry_wake.set()  # End the reconnect loop
         self.disconnect_serial()
         self.stop_system_monitor() # Stop the system monitor thread
         print("👋 Thank you for using Bongo Cat! Keep typing! ⌨️🐱")
@@ -859,3 +1088,4 @@ class BongoCatEngine:
 
 # For backwards compatibility 
 BongoCatController = BongoCatEngine
+
