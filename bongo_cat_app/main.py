@@ -5,6 +5,15 @@ Fixed threading model - Engine ALWAYS runs on main thread for proper keyboard ti
 """
 
 import sys
+import os
+
+# Force UTF-8 encoding for Windows console to support emojis
+os.environ['PYTHONUTF8'] = '1'
+if sys.stdout:
+    sys.stdout.reconfigure(encoding='utf-8')
+if sys.stderr:
+    sys.stderr.reconfigure(encoding='utf-8')
+
 import signal
 import argparse
 import threading
@@ -12,6 +21,7 @@ import time
 from config import ConfigManager
 from engine import BongoCatEngine
 from tray import BongoCatSystemTray
+import startup_manager
 
 class BongoCatApplication:
     """Main Bongo Cat application with FIXED thread-safe GUI"""
@@ -40,11 +50,16 @@ class BongoCatApplication:
             # Initialize configuration manager
             print("📂 Loading configuration...")
             self.config = ConfigManager()
-            
+
+            # Sync Windows registry with the config setting for "start with windows"
+            # (only for the built exe; respects a "Disabled" set in Task Manager)
+            print("🔄 Syncing Windows startup registry...")
+            startup_manager.sync_with_config(self.config)
+
             # Initialize engine with configuration
             print("🔧 Initializing Bongo Cat Engine...")
             self.engine = BongoCatEngine(config_manager=self.config)
-            
+
             # Initialize system tray (but don't start it yet)
             print("📱 Setting up system tray...")
             self.tray = BongoCatSystemTray(
@@ -52,15 +67,15 @@ class BongoCatApplication:
                 engine=self.engine,
                 on_exit_callback=self.shutdown
             )
-            
+
             # Connect engine to tray for status updates
             self.engine.set_tray_reference(self.tray)
-            
+
             # Connect tray to config for settings refresh
             self.config.add_change_callback(self.tray.on_config_change)
-            
+
             return True
-            
+
         except Exception as e:
             print(f"❌ Initialization error: {e}")
             return False
