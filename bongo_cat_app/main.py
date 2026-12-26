@@ -6,6 +6,7 @@ Fixed threading model - Engine ALWAYS runs on main thread for proper keyboard ti
 
 import sys
 import os
+
 # Force UTF-8 encoding for Windows console to support emojis
 os.environ['PYTHONUTF8'] = '1'
 if sys.stdout:
@@ -17,7 +18,6 @@ import signal
 import argparse
 import threading
 import time
-from pynput import keyboard
 from config import ConfigManager
 from engine import BongoCatEngine
 from tray import BongoCatSystemTray
@@ -136,61 +136,15 @@ class BongoCatApplication:
         return 0
 
     def _start_background_retry(self):
-        """Start background retry loop when ESP32 is unavailable.
-        Keeps the tray alive and periodically attempts to reconnect."""
-        retry_interval = 10  # seconds
-        self.engine._retry_stop_event = threading.Event()
-        self.engine._retry_running = True
+        """Keep the tray alive and connect in the background once the ESP32 is available"""
+        def retry_then_monitor():
+            if self.engine.wait_for_connection():
+                print("✅ Connected! Starting monitoring...")
+                self.engine.run_monitoring()
         
-        # Update tray to show retry in progress
-        if self.tray:
-            self.tray.update_connection_status("connecting")
-        
-        def retry_loop():
-            attempt = 0
-            while not self.engine._retry_stop_event.is_set():
-                attempt += 1
-                # Show "connecting" status while waiting
-                if self.tray:
-                    self.tray.update_connection_status("connecting")
-                print(f"\n🔄 Retry attempt {attempt} in {retry_interval}s...")
-                if self.engine._retry_stop_event.wait(timeout=retry_interval):
-                    break  # Stop signal received
-                
-                # Force port re-scan each retry cycle so it doesn't stick to unplugged COM ports
-                self.engine.port = 'AUTO'
-                print("🔌 Attempting to reconnect to ESP32...")
-                if self.engine.connect_serial():
-                    print("✅ Connected! Starting monitoring...")
-                    self.engine._retry_running = False
-                    # CRITICAL: Set running flag before starting animation thread
-                    self.engine.running = True
-                    # Show notification on successful background reconnect
-                    self.engine.show_connection_notification(success=True)
-                    # Update tray status
-                    if self.tray:
-                        self.tray.update_connection_status("connected")
-                    # Start system monitor
-                    self.engine.start_system_monitor()
-                    # Start animation loop
-                    update_thread = threading.Thread(target=self.engine.update_animation_loop, daemon=True)
-                    update_thread.start()
-                    # Start keyboard listener (blocking)
-                    try:
-                        with keyboard.Listener(on_press=self.engine.on_key_press) as listener:
-                            listener.join()
-                    except KeyboardInterrupt:
-                        pass
-                    break
-                else:
-                    print("❌ Retry failed - port still unavailable")
-                    # Keep showing connecting status for next retry
-        
-        retry_thread = threading.Thread(target=retry_loop, daemon=True)
-        retry_thread.start()
+        threading.Thread(target=retry_then_monitor, daemon=True).start()
         
         # Keep main thread alive for the tray to function
-        # Use a blocking wait that can be interrupted
         while self.running:
             try:
                 time.sleep(1)
@@ -206,10 +160,6 @@ class BongoCatApplication:
         print("🛑 Shutting down components...")
         
         self.running = False
-        
-        # Stop background retry thread if running
-        if self.engine and hasattr(self.engine, '_retry_stop_event'):
-            self.engine._retry_stop_event.set()
         
         # Stop engine first
         if self.engine:
