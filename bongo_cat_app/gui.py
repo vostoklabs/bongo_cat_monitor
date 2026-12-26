@@ -473,7 +473,7 @@ class BongoCatSettingsGUI:
             self.config.set_setting('startup', 'show_notifications', self.widgets['show_notifications'].get())
 
             # Sync the actual Windows registry entry with the setting
-            if not startup_manager.set_startup(start_with_windows):
+            if startup_manager.is_supported() and not startup_manager.set_startup(start_with_windows):
                 print("⚠️ Failed to update Windows startup registry entry")
             
             # Apply settings to Arduino immediately if engine is available

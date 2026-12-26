@@ -187,7 +187,8 @@ class BongoCatSystemTray:
             item(
                 "Start with Windows",
                 self.toggle_startup,
-                checked=lambda item: self.get_startup_setting()
+                checked=lambda item: self.get_startup_setting(),
+                visible=startup_manager.is_supported()
             ),
             item(
                 "Show Notifications",

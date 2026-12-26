@@ -12,11 +12,20 @@ Two registry locations are involved:
 
 import sys
 import os
-import winreg
+
+try:
+    import winreg
+except ImportError:
+    winreg = None  # Not on Windows: startup registration is unavailable
 
 KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APPROVED_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 APP_NAME = "BongoCat"
+
+
+def is_supported() -> bool:
+    """True when startup registration is available (Windows only)"""
+    return winreg is not None
 
 
 def is_frozen() -> bool:
@@ -73,6 +82,8 @@ def _clear_task_manager_flag():
 
 def set_startup(enabled: bool) -> bool:
     """Enable or disable start with Windows via the Registry Run key"""
+    if not is_supported():
+        return False
     try:
         key = winreg.OpenKey(
             winreg.HKEY_CURRENT_USER, KEY_PATH, 0,
@@ -104,6 +115,8 @@ def set_startup(enabled: bool) -> bool:
 
 def get_startup() -> bool:
     """Check if the app will actually start with Windows"""
+    if not is_supported():
+        return False
     try:
         key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY_PATH, 0, winreg.KEY_READ)
         try:
@@ -126,6 +139,9 @@ def sync_with_config(config) -> None:
     - Disabled in Task Manager: respect that and turn the setting off in the
       config instead of silently re-enabling it.
     """
+    if not is_supported():
+        return
+
     if not is_frozen():
         print("[INFO] Running from source - leaving Windows startup registry untouched")
         return
